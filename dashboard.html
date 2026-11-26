@@ -1,0 +1,141 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Rapide Watch — Telescope · Horizon · Pulse</title>
+  <style>
+    :root { --bg:#09090b; --card:#111114; --border:#27272a; --fg:#fafafa; --muted:#a1a1aa; --green:#22c55e; --red:#ef4444; --amber:#f59e0b; --blue:#38bdf8; }
+    * { box-sizing:border-box; }
+    body { margin:0; font-family:ui-sans-serif,system-ui,-apple-system,sans-serif; background:var(--bg); color:var(--fg); font-size:14px; }
+    header { border-bottom:1px solid var(--border); padding:0.9rem 1.5rem; display:flex; justify-content:space-between; align-items:center; gap:1rem; flex-wrap:wrap; }
+    .brand { font-weight:700; letter-spacing:-0.02em; display:flex; align-items:center; gap:0.5rem; }
+    .dot { width:9px; height:9px; border-radius:999px; background:var(--green); box-shadow:0 0 8px var(--green); }
+    .dot.paused { background:var(--amber); box-shadow:0 0 8px var(--amber); }
+    main { max-width:1240px; margin:0 auto; padding:1.5rem; display:flex; flex-direction:column; gap:1.25rem; }
+    .grid { display:grid; gap:0.85rem; grid-template-columns:repeat(auto-fit,minmax(165px,1fr)); }
+    .grid-2 { display:grid; gap:1rem; grid-template-columns:repeat(auto-fit,minmax(460px,1fr)); }
+    .card { background:var(--card); border:1px solid var(--border); border-radius:0.5rem; padding:1rem 1.25rem; }
+    .label { color:var(--muted); font-size:11px; text-transform:uppercase; letter-spacing:0.05em; }
+    .metric { font-size:1.5rem; font-weight:700; margin-top:0.25rem; }
+    h2 { margin:0 0 0.75rem; font-size:0.95rem; font-weight:600; color:var(--fg); display:flex; justify-content:space-between; align-items:center; }
+    table { width:100%; border-collapse:collapse; font-size:13px; }
+    th, td { text-align:left; padding:0.45rem 0.5rem; border-bottom:1px solid var(--border); word-break:break-word; }
+    th { color:var(--muted); font-weight:500; font-size:12px; }
+    .pill { display:inline-block; padding:0.1rem 0.5rem; border-radius:999px; font-size:11px; font-weight:600; background:#1f2937; color:var(--blue); }
+    .ok { color:var(--green); } .err { color:var(--red); } .warn { color:var(--amber); }
+    .btn { background:#18181b; border:1px solid var(--border); color:var(--fg); padding:0.35rem 0.75rem; border-radius:0.375rem; cursor:pointer; font-size:12px; }
+    .btn:hover { background:#27272a; }
+    .input { background:#18181b; border:1px solid var(--border); color:var(--fg); padding:0.35rem 0.65rem; border-radius:0.375rem; font-size:12px; width:200px; }
+    .muted { color:var(--muted); }
+  </style>
+</head>
+<body>
+  <header>
+    <div class="brand"><span id="live-dot" class="dot"></span> Rapide Watch <span class="muted" style="font-weight:400">· Telescope · Horizon · Pulse</span></div>
+    <div style="display:flex;gap:0.5rem;align-items:center;flex-wrap:wrap">
+      <input id="filter" class="input" type="search" placeholder="Filter routes / errors…" oninput="rerender()" />
+      <span id="goversion" class="pill">Go</span>
+      <button id="pause-btn" class="btn" onclick="togglePause()">Pause</button>
+      <button class="btn" onclick="clearWatch()">Clear</button>
+    </div>
+  </header>
+  <main>
+    <section class="grid">
+      <div class="card"><div class="label">Requests</div><div class="metric" id="m-req">0</div></div>
+      <div class="card"><div class="label">P95 Latency</div><div class="metric" id="m-p95">0ms</div></div>
+      <div class="card"><div class="label">Errors</div><div class="metric err" id="m-err">0</div></div>
+      <div class="card"><div class="label">Goroutines</div><div class="metric" id="m-gor">0</div></div>
+      <div class="card"><div class="label">Heap / GC</div><div class="metric" id="m-heap">0 MB</div></div>
+      <div class="card"><div class="label">Jobs (OK/Fail)</div><div class="metric" id="m-jobs">0 / 0</div></div>
+      <div class="card"><div class="label">Uptime</div><div class="metric" id="m-up">0s</div></div>
+    </section>
+
+    <section class="grid-2">
+      <div class="card">
+        <h2>Recent Requests <span class="muted">Telescope</span></h2>
+        <table><thead><tr><th>Route</th><th>Status</th><th>Latency</th></tr></thead><tbody id="tb-req"></tbody></table>
+      </div>
+      <div class="card">
+        <h2>Slowest Routes &amp; Scheduled Tasks <span class="muted">Pulse · Horizon</span></h2>
+        <table><thead><tr><th>Route / Task</th><th>Detail</th></tr></thead><tbody id="tb-pulse"></tbody></table>
+      </div>
+    </section>
+
+    <section class="grid-2">
+      <div class="card">
+        <h2>Exceptions <span class="muted">Real-Time Reporter</span></h2>
+        <table><thead><tr><th>Time</th><th>Error</th></tr></thead><tbody id="tb-err"></tbody></table>
+      </div>
+      <div class="card">
+        <h2>Queries &amp; Jobs <span class="muted">SQL · Queue</span></h2>
+        <table><thead><tr><th>Type</th><th>Detail</th><th>Latency</th></tr></thead><tbody id="tb-qj"></tbody></table>
+      </div>
+    </section>
+  </main>
+
+  <script>
+    const base = window.location.pathname.replace(/\/$/, "");
+    const token = new URLSearchParams(window.location.search).get("token");
+    const qs = token ? "?token=" + encodeURIComponent(token) : "";
+    let lastSnapshot = null;
+    let paused = false;
+
+    function esc(s) {
+      return String(s || "").replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+    }
+
+    function rerender() {
+      if (lastSnapshot) render(lastSnapshot);
+    }
+
+    function render(s) {
+      lastSnapshot = s;
+      const q = (document.getElementById("filter").value || "").toLowerCase();
+
+      document.getElementById("goversion").textContent = s.runtime.go_version;
+      document.getElementById("m-req").textContent = s.requests_total;
+      document.getElementById("m-p95").textContent = (s.p95_ms || 0) + "ms";
+      document.getElementById("m-err").textContent = s.errors_total;
+      document.getElementById("m-gor").textContent = s.runtime.goroutines;
+      document.getElementById("m-heap").textContent = s.runtime.heap_alloc_mb.toFixed(1) + " MB · " + s.runtime.last_gc_pause_ms.toFixed(2) + "ms";
+      document.getElementById("m-jobs").textContent = (s.jobs_ok || 0) + " / " + (s.jobs_failed || 0);
+      document.getElementById("m-up").textContent = s.runtime.uptime_seconds + "s";
+
+      const reqs = (s.recent || []).filter(r => !q || String(r.title).toLowerCase().includes(q));
+      document.getElementById("tb-req").innerHTML = reqs.map(r =>
+        `<tr><td>${esc(r.title)}</td><td class="${r.status>=500?'err':r.status>=400?'warn':'ok'}">${r.status}</td><td>${r.duration_ms}ms</td></tr>`
+      ).join("") || `<tr><td colspan="3" class="muted">No requests recorded yet.</td></tr>`;
+
+      const slowRows = (s.slowest_routes || []).map(x => `<tr><td>${esc(x.route)}</td><td class="warn">${x.max_ms}ms peak</td></tr>`);
+      const taskRows = (s.tasks || []).map(t => `<tr><td>${esc(t.Name)}</td><td class="muted">every ${(t.Interval/1e9).toFixed(0)}s</td></tr>`);
+      document.getElementById("tb-pulse").innerHTML = slowRows.concat(taskRows).join("") || `<tr><td colspan="2" class="muted">No metrics yet.</td></tr>`;
+
+      const errs = (s.exceptions || []).filter(e => !q || String(e.title).toLowerCase().includes(q));
+      document.getElementById("tb-err").innerHTML = errs.map(e =>
+        `<tr><td class="muted">${new Date(e.timestamp).toLocaleTimeString()}</td><td class="err">${esc(e.title)}</td></tr>`
+      ).join("") || `<tr><td colspan="2" class="muted">Zero exceptions recorded.</td></tr>`;
+
+      const qj = (s.queries || []).concat(s.jobs || []).sort((a, b) => b.id - a.id).slice(0, 25);
+      document.getElementById("tb-qj").innerHTML = qj.map(item =>
+        `<tr><td><span class="pill">${esc(item.kind)}</span></td><td>${esc(item.title)}</td><td class="muted">${item.duration_ms || 0}ms</td></tr>`
+      ).join("") || `<tr><td colspan="3" class="muted">No queries or jobs recorded yet.</td></tr>`;
+    }
+
+    function togglePause() {
+      paused = !paused;
+      document.getElementById("pause-btn").textContent = paused ? "Resume" : "Pause";
+      document.getElementById("live-dot").classList.toggle("paused", paused);
+    }
+
+    async function clearWatch() {
+      await fetch(base + "/api/clear" + qs, { method: "POST" });
+    }
+
+    const es = new EventSource(base + "/stream" + qs);
+    es.addEventListener("snapshot", e => {
+      if (!paused) render(JSON.parse(e.data));
+    });
+  </script>
+</body>
+</html>
