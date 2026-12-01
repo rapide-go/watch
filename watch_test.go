@@ -7,8 +7,7 @@ import (
 	"sync"
 	"testing"
 
-	"github.com/rapide-go/rapide/http/ctx"
-	router "github.com/rapide-go/rapide/routing"
+	"github.com/rapide-go/rapide"
 	watch "github.com/rapide-go/watch"
 )
 
@@ -75,7 +74,7 @@ func TestAuthorizationGuardAndSecurityHeaders(t *testing.T) {
 	)
 	defer watch.Configure(watch.WithToken(""), watch.WithAuthorize(nil))
 
-	r := router.New()
+	r := rapide.NewRouter()
 	watch.Mount(r)
 
 	// 1. Remote request without token -> 403 Forbidden
@@ -127,12 +126,12 @@ func TestConcurrentSafety(t *testing.T) {
 }
 
 func TestCustomAuthorizeOption(t *testing.T) {
-	watch.Configure(watch.WithAuthorize(func(c *ctx.Ctx) bool {
-		return c.Header("X-Admin") == "yes"
+	watch.Configure(watch.WithAuthorize(func(r *http.Request) bool {
+		return r.Header.Get("X-Admin") == "yes"
 	}))
 	defer watch.Configure(watch.WithAuthorize(nil))
 
-	r := router.New()
+	r := rapide.NewRouter()
 	watch.Mount(r)
 
 	req := httptest.NewRequest(http.MethodGet, "/_watch/api/snapshot", nil)

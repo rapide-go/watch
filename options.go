@@ -3,16 +3,16 @@ package watch
 import (
 	"crypto/subtle"
 	"net"
+	"net/http"
 	"os"
 	"strings"
 	"time"
 
-	"github.com/rapide-go/rapide/http/ctx"
-	"github.com/rapide-go/rapide/support/option"
+	schedule "github.com/rapide-go/rapide/console/scheduling"
 )
 
-// Option is a generic functional option for Watch Config.
-type Option = option.Option[Config]
+// Option configures Watch Config.
+type Option func(*Config)
 
 // Config controls security, retention, and streaming limits for Rapide Watch.
 type Config struct {
@@ -25,14 +25,13 @@ type Config struct {
 	SnapshotCacheTTL time.Duration
 	AllowRemote      bool
 	Token            string
-	Authorize        func(c *ctx.Ctx) bool
+	Authorize        func(r *http.Request) bool
 	IgnorePaths      []string
+	Scheduler        *schedule.Scheduler
+	Queues           []string
 }
 
-// DefaultConfig returns hardened production-safe defaults:
-//   - Localhost-only access unless Authorize, Token, or AllowRemote is explicitly configured
-//   - Bounded 500-entry O(1) ring buffer and 256-route slow-route cap
-//   - Max 16 concurrent SSE streams with 500ms snapshot caching
+// DefaultConfig returns hardened production-safe defaults.
 func DefaultConfig() Config {
 	return Config{
 		Prefix:           "/_watch",
@@ -84,7 +83,7 @@ func WithStreamInterval(d time.Duration) Option {
 }
 
 // WithAuthorize sets a custom authorization predicate for accessing Watch endpoints.
-func WithAuthorize(fn func(c *ctx.Ctx) bool) Option {
+func WithAuthorize(fn func(r *http.Request) bool) Option {
 	return func(c *Config) { c.Authorize = fn }
 }
 
@@ -105,35 +104,45 @@ func WithIgnorePaths(prefixes ...string) Option {
 	}
 }
 
-func (cfg Config) isAuthorized(c *ctx.Ctx) bool {
+// WithScheduler attaches a Scheduler so Watch displays scheduled tasks.
+func WithScheduler(s *schedule.Scheduler) Option {
+	return func(c *Config) { c.Scheduler = s }
+}
+
+// WithQueues attaches queue names displayed in Watch.
+func WithQueues(names ...string) Option {
+	return func(c *Config) { c.Queues = names }
+}
+
+func (cfg Config) isAuthorized(r *http.Request) bool {
 	if !cfg.Enabled {
 		return false
 	}
 	if cfg.Authorize != nil {
-		return cfg.Authorize(c)
+		return cfg.Authorize(r)
 	}
 	if cfg.Token != "" {
-		if matchWatchToken(c, cfg.Token) {
+		if matchWatchToken(r, cfg.Token) {
 			return true
 		}
-		return isLoopbackRequest(c)
+		return isLoopbackRequest(r)
 	}
 	if cfg.AllowRemote {
 		return true
 	}
-	return isLoopbackRequest(c)
+	return isLoopbackRequest(r)
 }
 
-func matchWatchToken(c *ctx.Ctx, expected string) bool {
+func matchWatchToken(r *http.Request, expected string) bool {
 	if expected == "" {
 		return false
 	}
-	candidate := strings.TrimPrefix(c.Request.Header.Get("Authorization"), "Bearer ")
+	candidate := strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer ")
 	if candidate == "" {
-		candidate = c.Request.Header.Get("X-Watch-Token")
+		candidate = r.Header.Get("X-Watch-Token")
 	}
 	if candidate == "" {
-		candidate = c.Request.URL.Query().Get("token")
+		candidate = r.URL.Query().Get("token")
 	}
 	if len(candidate) != len(expected) {
 		return false
@@ -141,10 +150,10 @@ func matchWatchToken(c *ctx.Ctx, expected string) bool {
 	return subtle.ConstantTimeCompare([]byte(candidate), []byte(expected)) == 1
 }
 
-func isLoopbackRequest(c *ctx.Ctx) bool {
-	host, _, err := net.SplitHostPort(c.Request.RemoteAddr)
+func isLoopbackRequest(r *http.Request) bool {
+	host, _, err := net.SplitHostPort(r.RemoteAddr)
 	if err != nil {
-		host = c.Request.RemoteAddr
+		host = r.RemoteAddr
 	}
 	host = strings.Trim(host, "[]")
 	if host == "localhost" || host == "" {

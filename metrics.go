@@ -6,8 +6,6 @@ import (
 	"time"
 
 	schedule "github.com/rapide-go/rapide/console/scheduling"
-	"github.com/rapide-go/rapide/container"
-	"github.com/rapide-go/rapide/queue"
 )
 
 var (
@@ -49,8 +47,7 @@ type Snapshot struct {
 	Exceptions []Entry             `json:"exceptions"`
 }
 
-// Capture builds a live Snapshot with short-TTL caching (default 500ms) so concurrent SSE
-// subscribers never trigger a storm of runtime.ReadMemStats stop-the-world pauses.
+// Capture builds a live Snapshot with short-TTL caching (default 500ms).
 func Capture(store *RingStore) Snapshot {
 	ttl := getConfig().SnapshotCacheTTL
 	if ttl > 0 {
@@ -90,17 +87,10 @@ func captureFresh(store *RingStore) Snapshot {
 		lastPauseMS = float64(ms.PauseNs[(ms.NumGC+255)%256]) / 1e6
 	}
 
-	var queues []string
-	if qm, err := container.TryUse[*queue.Pool](); err == nil && qm != nil {
-		queues = []string{"default"}
-	}
-	if mgr := tryQueueNames(); len(mgr) > 0 {
-		queues = mgr
-	}
-
+	cfg := getConfig()
 	var tasks []schedule.TaskInfo
-	if sched, err := container.TryUse[*schedule.Scheduler](); err == nil && sched != nil {
-		tasks = sched.Tasks()
+	if cfg.Scheduler != nil {
+		tasks = cfg.Scheduler.Tasks()
 	}
 
 	store.mu.RLock()
@@ -128,7 +118,7 @@ func captureFresh(store *RingStore) Snapshot {
 		JobsOK:     jobOK,
 		JobsFailed: jobFail,
 		P95MS:      store.P95LatencyMS(),
-		Queues:     queues,
+		Queues:     cfg.Queues,
 		Tasks:      tasks,
 		Slowest:    store.topSlowest(8),
 		Recent:     store.Recent("request", 40),
@@ -136,9 +126,4 @@ func captureFresh(store *RingStore) Snapshot {
 		Jobs:       store.Recent("job", 30),
 		Exceptions: store.Recent("exception", 25),
 	}
-}
-
-func tryQueueNames() []string {
-	defer func() { _ = recover() }()
-	return queue.Manager().Names()
 }

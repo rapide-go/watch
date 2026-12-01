@@ -1,18 +1,19 @@
 package watch
 
 import (
+	"context"
 	_ "embed"
+	"encoding/json/v2"
+	"fmt"
+	"log/slog"
 	"net/http"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
 
-	"github.com/rapide-go/rapide/container"
-	"github.com/rapide-go/rapide/foundation"
-	"github.com/rapide-go/rapide/http/ctx"
-	router "github.com/rapide-go/rapide/routing"
-	"github.com/rapide-go/rapide/support/option"
+	"github.com/rapide-go/rapide"
+	"github.com/rapide-go/rapide/database"
 )
 
 //go:embed dashboard.html
@@ -28,10 +29,14 @@ var (
 // DefaultStore is the shared bounded O(1) ring buffer powering Rapide Watch.
 var DefaultStore = NewRingStore(500)
 
-// Configure applies generic Option[Config] functional options to Rapide Watch.
+// Configure applies functional options to Rapide Watch.
 func Configure(opts ...Option) {
 	cfgMu.Lock()
-	option.Apply(&globalCfg, opts...)
+	for _, opt := range opts {
+		if opt != nil {
+			opt(&globalCfg)
+		}
+	}
 	cfg := globalCfg
 	cfgMu.Unlock()
 
@@ -47,7 +52,7 @@ func getConfig() Config {
 	return globalCfg
 }
 
-// Record logs a custom observability event ("query", "job", "event", etc.) into Rapide Watch.
+// Record logs a custom observability event ("query", "job", "event", etc.) into DefaultStore.
 func Record(kind, title string, durationMS int64, meta map[string]any) {
 	if !getConfig().Enabled {
 		return
@@ -55,7 +60,7 @@ func Record(kind, title string, durationMS int64, meta map[string]any) {
 	DefaultStore.Record(kind, title, 0, durationMS, meta)
 }
 
-// RecordQuery logs a SQL query execution into Rapide Watch.
+// RecordQuery logs a SQL query execution into DefaultStore.
 func RecordQuery(sql string, durationMS int64, meta map[string]any) {
 	Record("query", sql, durationMS, meta)
 }
@@ -74,42 +79,113 @@ func RecordJob(name string, durationMS int64, err error) {
 	DefaultStore.Record("job", name, status, durationMS, meta)
 }
 
+// QueryHook returns a database.QueryHook that records every SQL query into store (defaults to DefaultStore).
+func QueryHook(store ...*RingStore) database.QueryHook {
+	st := DefaultStore
+	if len(store) > 0 && store[0] != nil {
+		st = store[0]
+	}
+	return func(_ context.Context, query string, dur time.Duration, err error) {
+		if !getConfig().Enabled {
+			return
+		}
+		status := 0
+		var meta map[string]any
+		if err != nil {
+			status = 1
+			meta = map[string]any{"error": err.Error()}
+		}
+		st.Record("query", query, status, dur.Milliseconds(), meta)
+	}
+}
+
+// LogHandler returns a slog.Handler that forwards Error-level log records into store as exceptions,
+// designed to plug directly into slog.NewMultiHandler / log.New(..., watch.LogHandler()).
+func LogHandler(store ...*RingStore) slog.Handler {
+	st := DefaultStore
+	if len(store) > 0 && store[0] != nil {
+		st = store[0]
+	}
+	return &watchLogHandler{store: st}
+}
+
+type watchLogHandler struct {
+	store *RingStore
+}
+
+func (h *watchLogHandler) Enabled(_ context.Context, level slog.Level) bool {
+	return level >= slog.LevelError && getConfig().Enabled
+}
+
+func (h *watchLogHandler) Handle(_ context.Context, r slog.Record) error {
+	meta := make(map[string]any)
+	r.Attrs(func(a slog.Attr) bool {
+		meta[a.Key] = a.Value.Any()
+		return true
+	})
+	h.store.Record("exception", r.Message, 500, 0, meta)
+	return nil
+}
+
+func (h *watchLogHandler) WithAttrs(_ []slog.Attr) slog.Handler { return h }
+func (h *watchLogHandler) WithGroup(_ string) slog.Handler      { return h }
+
+type statusWriter struct {
+	http.ResponseWriter
+	status int
+	bytes  int
+}
+
+func (w *statusWriter) WriteHeader(code int) {
+	w.status = code
+	w.ResponseWriter.WriteHeader(code)
+}
+
+func (w *statusWriter) Write(p []byte) (int, error) {
+	n, err := w.ResponseWriter.Write(p)
+	w.bytes += n
+	return n, err
+}
+
+func (w *statusWriter) Unwrap() http.ResponseWriter {
+	return w.ResponseWriter
+}
+
 // Middleware records every HTTP request (skipping Watch itself and ignored paths) into DefaultStore.
-func Middleware(prefix ...string) router.Middleware {
+func Middleware(prefix ...string) func(http.Handler) http.Handler {
 	overridePrefix := ""
 	if len(prefix) > 0 && prefix[0] != "" {
 		overridePrefix = "/" + strings.Trim(prefix[0], "/")
 	}
-	return func(next router.Handler) router.Handler {
-		return func(c *ctx.Ctx) error {
+	return func(next http.Handler) http.Handler {
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			cfg := getConfig()
 			if !cfg.Enabled {
-				return next(c)
+				next.ServeHTTP(w, r)
+				return
 			}
 			p := cfg.Prefix
 			if overridePrefix != "" {
 				p = overridePrefix
 			}
-			reqPath := c.Request.URL.Path
+			reqPath := r.URL.Path
 			if strings.HasPrefix(reqPath, p) || isIgnoredPath(reqPath, cfg.IgnorePaths) {
-				return next(c)
+				next.ServeHTTP(w, r)
+				return
 			}
 
 			start := time.Now()
-			err := next(c)
-			if err != nil && !c.Written() {
-				c.WriteError(err)
-				err = nil
-			}
+			rec := &statusWriter{ResponseWriter: w, status: http.StatusOK}
+			next.ServeHTTP(rec, r)
+
 			DefaultStore.Record(
 				"request",
-				c.Request.Method+" "+reqPath,
-				c.StatusCode(),
+				r.Method+" "+reqPath,
+				rec.status,
 				time.Since(start).Milliseconds(),
-				map[string]any{"bytes": c.BytesWritten()},
+				map[string]any{"bytes": rec.bytes},
 			)
-			return err
-		}
+		})
 	}
 }
 
@@ -131,20 +207,23 @@ func applySecurityHeaders(w http.ResponseWriter) {
 	h.Set("Content-Security-Policy", "default-src 'self'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; connect-src 'self'")
 }
 
-func guardMiddleware(cfgFn func() Config) router.Middleware {
-	return func(next router.Handler) router.Handler {
-		return func(c *ctx.Ctx) error {
-			applySecurityHeaders(c.Writer)
-			if !cfgFn().isAuthorized(c) {
-				return &ctx.HTTPError{Code: http.StatusForbidden, Message: "watch access denied"}
+func guardMiddleware(cfgFn func() Config) func(http.Handler) http.Handler {
+	return func(next http.Handler) http.Handler {
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			applySecurityHeaders(w)
+			if !cfgFn().isAuthorized(r) {
+				w.Header().Set("Content-Type", "application/json; charset=utf-8")
+				w.WriteHeader(http.StatusForbidden)
+				_, _ = w.Write([]byte(`{"status":403,"error":"watch access denied"}`))
+				return
 			}
-			return next(c)
-		}
+			next.ServeHTTP(w, r)
+		})
 	}
 }
 
-// Mount attaches the hardened Rapide Watch dashboard, JSON snapshot API, and SSE stream.
-func Mount(r *router.Router, opts ...Option) {
+// Mount attaches the hardened Rapide Watch dashboard, JSON snapshot API, and SSE stream on r.
+func Mount(r *rapide.Router, opts ...Option) {
 	if len(opts) > 0 {
 		Configure(opts...)
 	}
@@ -156,30 +235,54 @@ func Mount(r *router.Router, opts ...Option) {
 
 	guard := guardMiddleware(getConfig)
 
-	r.Get(p, func(c *ctx.Ctx) error {
-		return c.HTML(dashboardHTML)
-	}, guard).As("watch.dashboard")
+	r.Get(p, func(w http.ResponseWriter, _ *http.Request) error {
+		return rapide.HTML(w, http.StatusOK, string(dashboardHTML))
+	}, guard).Name("watch.dashboard")
 
-	r.Get(p+"/api/snapshot", func(c *ctx.Ctx) error {
-		return c.JSON(Capture(DefaultStore))
-	}, guard).As("watch.snapshot")
+	r.Get(p+"/api/snapshot", func(w http.ResponseWriter, _ *http.Request) error {
+		return rapide.JSON(w, http.StatusOK, Capture(DefaultStore))
+	}, guard).Name("watch.snapshot")
 
-	r.Post(p+"/api/clear", func(c *ctx.Ctx) error {
+	r.Post(p+"/api/clear", func(w http.ResponseWriter, _ *http.Request) error {
 		DefaultStore.Clear()
 		invalidateSnapshotCache()
-		return c.Status(http.StatusNoContent).NoContent()
-	}, guard).As("watch.clear")
+		return rapide.NoContent(w)
+	}, guard).Name("watch.clear")
 
-	r.Get(p+"/stream", func(c *ctx.Ctx) error {
+	r.Get(p+"/stream", func(w http.ResponseWriter, req *http.Request) error {
 		curCfg := getConfig()
 		if int(activeStreams.Add(1)) > curCfg.MaxStreamClients {
 			activeStreams.Add(-1)
-			return &ctx.HTTPError{Code: http.StatusServiceUnavailable, Message: "watch stream limit reached"}
+			return rapide.Abort(http.StatusServiceUnavailable, "watch stream limit reached")
 		}
 		defer activeStreams.Add(-1)
 
-		sse := c.SSE()
-		_ = sse.SendJSON("snapshot", Capture(DefaultStore))
+		flusher, ok := w.(http.Flusher)
+		if !ok {
+			return rapide.Abort(http.StatusInternalServerError, "streaming unsupported")
+		}
+		w.Header().Set("Content-Type", "text/event-stream")
+		w.Header().Set("Cache-Control", "no-cache")
+		w.Header().Set("Connection", "keep-alive")
+		w.Header().Set("X-Accel-Buffering", "no")
+		w.WriteHeader(http.StatusOK)
+		flusher.Flush()
+
+		sendSnap := func() error {
+			raw, err := json.Marshal(Capture(DefaultStore))
+			if err != nil {
+				return err
+			}
+			if _, err := fmt.Fprintf(w, "event: snapshot\ndata: %s\n\n", raw); err != nil {
+				return err
+			}
+			flusher.Flush()
+			return nil
+		}
+
+		if err := sendSnap(); err != nil {
+			return nil
+		}
 
 		interval := curCfg.StreamInterval
 		if interval < 250*time.Millisecond {
@@ -189,55 +292,13 @@ func Mount(r *router.Router, opts ...Option) {
 		defer ticker.Stop()
 		for {
 			select {
-			case <-sse.Done():
+			case <-req.Context().Done():
 				return nil
 			case <-ticker.C:
-				if err := sse.SendJSON("snapshot", Capture(DefaultStore)); err != nil {
+				if err := sendSnap(); err != nil {
 					return nil
 				}
 			}
 		}
-	}, guard).As("watch.stream")
-}
-
-// Provider hooks Rapide Watch into the application lifecycle:
-//   - Registers unhandled exception reporting via ctx.Report(...)
-//   - Auto-mounts the hardened `/_watch` dashboard on app.OnBooted(...)
-type Provider struct {
-	foundation.BaseProvider
-	Options []Option
-}
-
-func (p Provider) Register(app *foundation.App) error {
-	if len(p.Options) > 0 {
-		Configure(p.Options...)
-	}
-	container.Bind[*RingStore](app.Container, DefaultStore)
-	ctx.Report(func(c *ctx.Ctx, err error) {
-		if !getConfig().Enabled {
-			return
-		}
-		path := ""
-		if c != nil && c.Request != nil && c.Request.URL != nil {
-			path = c.Request.URL.Path
-		}
-		DefaultStore.Record("exception", err.Error(), 500, 0, map[string]any{
-			"path": path,
-		})
-	})
-	return nil
-}
-
-func (p Provider) Boot(app *foundation.App) error {
-	app.OnBooted(func(a *foundation.App) error {
-		if r, err := container.TryResolve[*router.Router](a.Container); err == nil && r != nil {
-			Mount(r)
-		}
-		return nil
-	})
-	return nil
-}
-
-func init() {
-	foundation.AddProvider(Provider{})
+	}, guard).Name("watch.stream")
 }
